@@ -1,5 +1,6 @@
 import { io, Socket } from 'socket.io-client';
 import type { Difficulty, Puzzle, PlayerState, PlayerProgress } from '../types/game.types.js';
+import type { ActiveSessionSnapshot } from '../utils/activeSession.js';
 import { getClientId } from '../utils/clientId.js';
 
 // Get socket URL from environment variable
@@ -21,6 +22,7 @@ export interface RoomJoinedEvent {
 export interface RoomCreatedEvent extends RoomJoinedEvent {}
 
 export interface MoveMadeEvent {
+  roomCode?: string;
   playerId: string;
   cellIndex: number;
   value: number | null;
@@ -28,15 +30,24 @@ export interface MoveMadeEvent {
 }
 
 export interface PuzzleRestartedEvent {
+  roomCode?: string;
   playerId: string;
   playerState: PlayerState | null;
   allPlayers: PlayerProgress[];
 }
 
+export interface PlayerRosterEvent {
+  roomCode?: string;
+  playerId: string;
+  playerName?: string;
+  newName?: string;
+  allPlayers: PlayerProgress[];
+}
+
 export class SocketService {
   private socket: Socket | null = null;
-  /** Single pending join so reconnect + manual join don't stack once('connect') handlers. */
-  private pendingJoinHandler: (() => void) | null = null;
+  /** Pending joins keyed by room so reconnect can rejoin multiple rooms. */
+  private pendingJoinHandlers = new Map<string, () => void>();
 
   connect(): Socket {
     // If socket exists and is connected, return it
@@ -55,15 +66,16 @@ export class SocketService {
       transports: ['websocket'],
       reconnection: true,
       reconnectionDelay: 1000,
-      reconnectionDelayMax: 10000,
-      reconnectionAttempts: 15,
+      reconnectionDelayMax: 5000,
+      // A Railway deploy can take longer than a short retry budget.
+      reconnectionAttempts: Infinity,
     });
 
     return this.socket;
   }
 
   disconnect(): void {
-    this.clearPendingJoin();
+    this.clearPendingJoins();
     if (this.socket) {
       this.socket.disconnect();
       this.socket = null;
@@ -74,16 +86,29 @@ export class SocketService {
     return this.socket;
   }
 
-  private clearPendingJoin(): void {
-    if (this.socket && this.pendingJoinHandler) {
-      this.socket.off('connect', this.pendingJoinHandler);
+  private clearPendingJoins(): void {
+    if (this.socket) {
+      for (const handler of this.pendingJoinHandlers.values()) {
+        this.socket.off('connect', handler);
+      }
     }
-    this.pendingJoinHandler = null;
+    this.pendingJoinHandlers.clear();
+  }
+
+  private clearPendingJoin(roomKey?: string): void {
+    if (roomKey) {
+      const handler = this.pendingJoinHandlers.get(roomKey);
+      if (handler && this.socket) {
+        this.socket.off('connect', handler);
+      }
+      this.pendingJoinHandlers.delete(roomKey);
+      return;
+    }
+    this.clearPendingJoins();
   }
 
   // Room events
   createRoom(difficulty: Difficulty, playerName: string): void {
-    this.clearPendingJoin();
     this.socket?.emit('create-room', {
       difficulty,
       playerName,
@@ -97,42 +122,80 @@ export class SocketService {
       this.connect();
     }
 
+    const normalized = roomCode.trim().toUpperCase();
     const payload = {
-      roomCode,
+      roomCode: normalized,
       playerName,
       clientId: getClientId(),
     };
 
-    // Replace any prior pending join (avoids duplicate join-room on reconnect races)
-    this.clearPendingJoin();
+    // Replace any prior pending join for this room (avoids duplicate join-room on reconnect races)
+    this.clearPendingJoin(normalized);
 
     // If socket is connected, emit immediately
     if (this.socket && this.socket.connected) {
       this.socket.emit('join-room', payload);
     } else if (this.socket) {
-      this.pendingJoinHandler = () => {
-        this.pendingJoinHandler = null;
+      const handler = () => {
+        this.pendingJoinHandlers.delete(normalized);
         this.socket?.emit('join-room', payload);
       };
-      this.socket.once('connect', this.pendingJoinHandler);
+      this.pendingJoinHandlers.set(normalized, handler);
+      this.socket.once('connect', handler);
     }
   }
 
-  leaveRoom(): void {
-    this.socket?.emit('leave-room');
+  leaveRoom(roomCode?: string): void {
+    this.socket?.emit('leave-room', roomCode ? { roomCode } : {});
   }
 
-  updatePlayerName(newName: string): void {
-    this.socket?.emit('update-player-name', { newName });
+  /** Recreate a room from the browser's copy when a deploy wiped the in-memory one. */
+  restoreRoom(snapshot: ActiveSessionSnapshot): void {
+    if (!this.socket) this.connect();
+    const normalized = snapshot.roomCode.trim().toUpperCase();
+    const payload = {
+      roomCode: snapshot.roomCode,
+      difficulty: snapshot.difficulty,
+      puzzle: snapshot.puzzle,
+      playerName: snapshot.playerName,
+      clientId: getClientId(),
+      moves: snapshot.moves,
+      timerStartTime: snapshot.timerStartTime,
+      completionTime: snapshot.completionTime,
+    };
+    this.clearPendingJoin(normalized);
+    if (this.socket?.connected) {
+      this.socket.emit('restore-room', payload);
+      return;
+    }
+    if (this.socket) {
+      const handler = () => {
+        this.pendingJoinHandlers.delete(normalized);
+        this.socket?.emit('restore-room', payload);
+      };
+      this.pendingJoinHandlers.set(normalized, handler);
+      this.socket.once('connect', handler);
+    }
+  }
+
+  updatePlayerName(newName: string, roomCode?: string): void {
+    this.socket?.emit('update-player-name', {
+      newName,
+      ...(roomCode ? { roomCode } : {}),
+    });
   }
 
   // Game events
-  makeMove(cellIndex: number, value: number | null): void {
-    this.socket?.emit('make-move', { cellIndex, value });
+  makeMove(cellIndex: number, value: number | null, roomCode?: string): void {
+    this.socket?.emit('make-move', {
+      cellIndex,
+      value,
+      ...(roomCode ? { roomCode } : {}),
+    });
   }
 
-  restartPuzzle(): void {
-    this.socket?.emit('restart-puzzle');
+  restartPuzzle(roomCode?: string): void {
+    this.socket?.emit('restart-puzzle', roomCode ? { roomCode } : {});
   }
 
   // Event listeners
@@ -160,15 +223,15 @@ export class SocketService {
     this.socket?.on('move-error', callback);
   }
 
-  onPlayerJoined(callback: (data: { playerId: string; playerName: string; allPlayers: PlayerProgress[] }) => void): void {
+  onPlayerJoined(callback: (data: PlayerRosterEvent) => void): void {
     this.socket?.on('player-joined', callback);
   }
 
-  onPlayerLeft(callback: (data: { playerId: string; allPlayers: PlayerProgress[] }) => void): void {
+  onPlayerLeft(callback: (data: PlayerRosterEvent) => void): void {
     this.socket?.on('player-left', callback);
   }
 
-  onPlayerNameUpdated(callback: (data: { playerId: string; newName: string; allPlayers: PlayerProgress[] }) => void): void {
+  onPlayerNameUpdated(callback: (data: PlayerRosterEvent) => void): void {
     this.socket?.on('player-name-updated', callback);
   }
 

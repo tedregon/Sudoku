@@ -1,7 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { OAuth2Client } from 'google-auth-library';
 import type { AuthStore, StoredUser } from './store.js';
-import { hashPassword, verifyPassword } from './passwords.js';
 
 const SESSION_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -43,12 +42,6 @@ function assertEmail(email: string): string {
   return normalized;
 }
 
-function assertPassword(password: string): void {
-  if (password.length < 8 || password.length > 128) {
-    throw new AuthError(400, 'Password must be at least 8 characters.');
-  }
-}
-
 function hashToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
 }
@@ -68,36 +61,6 @@ export function googleClientId(): string | null {
 
 export class AuthService {
   constructor(private store: AuthStore) {}
-
-  async register(nameInput: string, emailInput: string, password: string): Promise<PublicUser> {
-    const name = normalizeName(nameInput);
-    if (!name) throw new AuthError(400, 'Name must be 1–20 characters.');
-    const email = assertEmail(emailInput);
-    assertPassword(password);
-    const existing = await this.store.findUserByEmail(email);
-    if (existing) throw new AuthError(409, 'An account with that email already exists.');
-    const user: StoredUser & { createdAt: number } = {
-      id: randomUUID(),
-      email,
-      name,
-      passwordHash: await hashPassword(password),
-      googleSub: null,
-      createdAt: Date.now(),
-    };
-    await this.store.insertUser(user);
-    return publicUser(user);
-  }
-
-  async login(emailInput: string, password: string): Promise<PublicUser> {
-    const email = assertEmail(emailInput);
-    const user = await this.store.findUserByEmail(email);
-    if (!user || !user.passwordHash) {
-      throw new AuthError(401, 'Email or password is incorrect.');
-    }
-    const ok = await verifyPassword(password, user.passwordHash);
-    if (!ok) throw new AuthError(401, 'Email or password is incorrect.');
-    return publicUser(user);
-  }
 
   async signInWithGoogle(credential: string): Promise<PublicUser> {
     const client = getGoogleClient();

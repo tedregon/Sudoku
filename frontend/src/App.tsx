@@ -6,7 +6,7 @@ import { GameBoard } from './components/GameBoard';
 import { NumberSelector } from './components/NumberSelector';
 import { JoinRoomModal } from './components/JoinRoomModal';
 import { LoadGameModal } from './components/LoadGameModal';
-import { AccountModal } from './components/AccountModal';
+import { GoogleSignInButton } from './components/GoogleSignInButton';
 import { useAuth } from './hooks/useAuth';
 import { PlayerList } from './components/PlayerList';
 import { Timer } from './components/Timer';
@@ -21,6 +21,15 @@ import './App.css';
 type ColorTheme = 'day' | 'night';
 
 const THEME_STORAGE_KEY = 'sudoku-theme';
+const HIDE_TIMER_STORAGE_KEY = 'sudoku-hide-timer';
+
+function readHideTimer(): boolean {
+  try {
+    return localStorage.getItem(HIDE_TIMER_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
 
 function systemTheme(): ColorTheme {
   return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'night' : 'day';
@@ -58,13 +67,17 @@ function App() {
   useSocket();
   const {
     roomState,
+    joinedRooms,
+    activeRoomCode,
     isConnected,
     selectedNumber,
     showCandidates,
     error,
+    isRestoringSession,
     setShowCandidates,
     createRoom,
     joinRoom,
+    switchRoom,
     leaveRoom,
     updatePlayerName,
     selectNumber,
@@ -95,8 +108,6 @@ function App() {
     return localStorage.getItem('sudoku-player-name') || 'Player';
   });
   const playerName = auth.user?.name || guestName;
-  const [showAccountModal, setShowAccountModal] = useState(false);
-  const [accountMode, setAccountMode] = useState<'create' | 'sign-in'>('sign-in');
   const [accountError, setAccountError] = useState<string | null>(null);
   const [showJoinModal, setShowJoinModal] = useState(false);
   const [showLoadModal, setShowLoadModal] = useState(false);
@@ -116,6 +127,7 @@ function App() {
   const [appView, setAppView] = useState<'account' | 'game'>('game');
   const [colorTheme, setColorTheme] = useState<ColorTheme>(() => readThemePreference().theme);
   const [useSystemTheme, setUseSystemTheme] = useState(() => readThemePreference().useSystem);
+  const [hideTimer, setHideTimer] = useState(readHideTimer);
   const navMenuRef = useRef<HTMLDivElement>(null);
   const pendingAccountNameRef = useRef<string | null>(null);
   const hasAutoCreated = useRef(false);
@@ -162,6 +174,15 @@ function App() {
       localStorage.setItem(THEME_STORAGE_KEY, colorTheme);
     } catch {
       // The chosen theme still applies for this session if storage is unavailable.
+    }
+  };
+
+  const handleHideTimerChange = (checked: boolean) => {
+    setHideTimer(checked);
+    try {
+      localStorage.setItem(HIDE_TIMER_STORAGE_KEY, checked ? '1' : '0');
+    } catch {
+      // The preference still applies for this session if storage is unavailable.
     }
   };
 
@@ -295,7 +316,7 @@ function App() {
   // Auto-create "Very Hard" room on mount only when no URL room and no stored room to try
   useEffect(() => {
     // Don't auto-create if we're already in a room or have already auto-created
-    if (!auth.ready || roomState || hasAutoCreated.current) {
+    if (!auth.ready || roomState || hasAutoCreated.current || isRestoringSession) {
       return;
     }
     // Don't auto-create if we are trying to join from URL params
@@ -304,8 +325,13 @@ function App() {
     }
     
     // Wait a bit to see if URL or stored-room join will run first
-    const checkDelay = setTimeout(() => {
-      if (!roomState && !hasAutoCreated.current && !hasUrlRoomCode.current) {
+    let checkDelay = window.setTimeout(function waitForStoredRoom() {
+      if (hasAutoCreated.current || hasUrlRoomCode.current) return;
+      if (localStorage.getItem('sudoku-last-room-code')) {
+        checkDelay = window.setTimeout(waitForStoredRoom, 500);
+        return;
+      }
+      if (!hasAutoCreated.current && !hasUrlRoomCode.current) {
         const socket = socketService.getSocket();
         if (!socket) {
           // Socket not created yet, wait a bit and retry
@@ -338,7 +364,7 @@ function App() {
     return () => {
       clearTimeout(checkDelay);
     };
-  }, [auth.ready, roomState, createRoom, playerName]);
+  }, [auth.ready, roomState, createRoom, playerName, isRestoringSession]);
 
   // Guests keep a local name. Signed-in names live on the account.
   useEffect(() => {
@@ -386,33 +412,26 @@ function App() {
 
   const handleGoHome = () => {
     window.history.replaceState({}, '', window.location.pathname);
+    setAppView('game');
     const difficulty = roomState?.difficulty ?? 'very-hard';
-    if (roomState) {
-      leaveRoom();
-      setTimeout(() => {
-        createRoom(difficulty, playerName);
-      }, 100);
-    } else {
-      createRoom(difficulty, playerName);
-    }
+    // Keep existing rooms open; open another puzzle alongside them
+    createRoom(difficulty, playerName);
   };
 
   const handleDifficultyClick = (difficulty: Difficulty) => {
-    // Leave current room if in one, then create new room
-    if (roomState) {
-      leaveRoom();
-      // Small delay to ensure leave completes before creating new room
-      setTimeout(() => {
-        createRoom(difficulty, playerName);
-      }, 100);
-    } else {
-      createRoom(difficulty, playerName);
-    }
+    // Create a new room without leaving rooms you're already in
+    createRoom(difficulty, playerName);
   };
 
   const handleNewGameClick = () => {
     const difficulty = roomState?.difficulty ?? 'very-hard';
     handleDifficultyClick(difficulty);
+  };
+
+  const handleLeaveCurrentRoom = () => {
+    if (activeRoomCode) {
+      leaveRoom(activeRoomCode);
+    }
   };
 
   const handleUpdatePlayerName = (name: string) => {
@@ -610,13 +629,19 @@ function App() {
         {showFinished && roomState?.playerState && (
           <Toast tone="success" icon="confetti" onDismiss={() => setFinishedDismissed(true)}>
             <span className="app__completion-title">
-              You finished in{' '}
-              <span className="app__completion-time">
-                <Timer
-                  timerStartTime={roomState.playerState.timerStartTime}
-                  completionTime={roomState.playerState.completionTime}
-                />
-              </span>
+              {hideTimer ? (
+                'You finished'
+              ) : (
+                <>
+                  You finished in{' '}
+                  <span className="app__completion-time">
+                    <Timer
+                      timerStartTime={roomState.playerState.timerStartTime}
+                      completionTime={roomState.playerState.completionTime}
+                    />
+                  </span>
+                </>
+              )}
             </span>
           </Toast>
         )}
@@ -663,7 +688,7 @@ function App() {
                   aria-label="Sudoku Rivals"
                   onClick={handleGoHome}
                 >
-                  <img src="/icon.png" alt="" className="app__nav-logo" />
+                  <img src="/icon.svg" alt="" className="app__nav-logo" />
                   <span className="app__nav-wordmark">
                     <span>Sudoku</span>
                     <span>Rivals</span>
@@ -781,6 +806,7 @@ function App() {
               players={roomState.allPlayers}
               currentPlayerId={roomState.playerState?.playerId || null}
               onUpdatePlayerName={handleUpdatePlayerName}
+              showTimers={!hideTimer}
             />
           </div>
         )}
@@ -793,28 +819,6 @@ function App() {
         initialName={playerName}
         onClose={() => setShowJoinModal(false)}
         onJoin={handleJoinRoom}
-      />
-      <AccountModal
-        isOpen={showAccountModal}
-        mode={accountMode}
-        googleClientId={auth.googleClientId}
-        onClose={() => setShowAccountModal(false)}
-        onModeChange={setAccountMode}
-        onCreate={async (name, email, password) => {
-          await auth.register(name, email, password);
-          setShowAccountModal(false);
-          setAccountError(null);
-        }}
-        onSignIn={async (email, password) => {
-          await auth.login(email, password);
-          setShowAccountModal(false);
-          setAccountError(null);
-        }}
-        onGoogle={async (credential) => {
-          await auth.loginGoogle(credential);
-          setShowAccountModal(false);
-          setAccountError(null);
-        }}
       />
       <LoadGameModal
         isOpen={showLoadModal}
@@ -833,6 +837,58 @@ function App() {
         >
           <div className="app__settings">
             <h2 className="app__account-placeholder-title">Account & Settings</h2>
+            <div className="app__settings-columns">
+            <div className="app__settings-column app__settings-column--account">
+            <section className="app__settings-section" aria-labelledby="settings-account">
+              <h3 id="settings-account" className="app__settings-heading">Account</h3>
+              <div className="app__account">
+              {auth.user ? (
+                <>
+                  <p className="app__account-name" title={auth.user.email}>{auth.user.name}</p>
+                  <p className="app__account-hint">Name saved to your account</p>
+                  <button
+                    type="button"
+                    className="app__nav-join-btn app__nav-join-btn--secondary"
+                    onClick={() => {
+                      void auth.logout();
+                    }}
+                  >
+                    Sign out
+                  </button>
+                </>
+              ) : (
+                <>
+                  <GoogleSignInButton
+                    clientId={auth.googleClientId}
+                    onSuccess={async (credential) => {
+                      await auth.loginGoogle(credential);
+                      setAccountError(null);
+                    }}
+                  />
+                  <p className="app__account-hint">
+                    Signing in uses your Google account.
+                  </p>
+                  <p className="app__legal-links">
+                    <a href="privacy.html" className="app__text-link">Privacy policy</a>
+                    <a href="terms.html" className="app__text-link">Terms of service</a>
+                  </p>
+                </>
+              )}
+              {accountError && <p className="account-modal__error" role="alert">{accountError}</p>}
+            </div>
+            </section>
+            <section className="app__settings-section" aria-labelledby="settings-privacy">
+              <h3 id="settings-privacy" className="app__settings-heading">Privacy</h3>
+              <p className="app__account-hint">
+                How Sudoku Rivals handles your account and game information.
+              </p>
+              <p className="app__legal-links">
+                <a href="privacy.html" className="app__text-link">Privacy policy</a>
+                <a href="terms.html" className="app__text-link">Terms of service</a>
+              </p>
+            </section>
+            </div>
+            <div className="app__settings-column app__settings-column--appearance">
             <section className="app__settings-section" aria-labelledby="settings-appearance">
               <h3 id="settings-appearance" className="app__settings-heading">Appearance</h3>
               <div className="app__appearance">
@@ -858,6 +914,14 @@ function App() {
                     <span className="app__theme-toggle-thumb" />
                   </span>
                 </button>
+                <label className="app__toggle app__hide-timer">
+                  <span>Hide timer</span>
+                  <input
+                    type="checkbox"
+                    checked={hideTimer}
+                    onChange={(e) => handleHideTimerChange(e.target.checked)}
+                  />
+                </label>
                 <span className="app__font-size-label" id="settings-cell-size">Cell size</span>
                 <div className="app__font-size-buttons" role="group" aria-labelledby="settings-cell-size">
                   <button
@@ -881,39 +945,8 @@ function App() {
                 </div>
               </div>
             </section>
-            <section className="app__settings-section" aria-labelledby="settings-account">
-              <h3 id="settings-account" className="app__settings-heading">Account</h3>
-              <div className="app__account">
-              {auth.user ? (
-                <>
-                  <p className="app__account-name" title={auth.user.email}>{auth.user.name}</p>
-                  <p className="app__account-hint">Name saved to your account</p>
-                  <button
-                    type="button"
-                    className="app__nav-join-btn app__nav-join-btn--secondary"
-                    onClick={() => {
-                      void auth.logout();
-                    }}
-                  >
-                    Sign out
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  className="app__nav-join-btn app__nav-join-btn--secondary"
-                  onClick={() => {
-                    setAccountMode('sign-in');
-                    setShowAccountModal(true);
-                    setAccountError(null);
-                  }}
-                >
-                  Sign in
-                </button>
-              )}
-              {accountError && <p className="account-modal__error" role="alert">{accountError}</p>}
             </div>
-            </section>
+            </div>
           </div>
         </div>
       ) : (
@@ -929,28 +962,70 @@ function App() {
             <div className="app__subheader">
               <div className="app__subheader-room">
                 <h2 className="app__subheader-title">
-                  Room
+                  {joinedRooms.length > 1 ? 'Rooms' : 'Room'}
                 </h2>
-                <div className="app__copy-code-wrapper">
+                {joinedRooms.length > 1 ? (
+                  <div className="app__room-switcher" role="tablist" aria-label="Open rooms">
+                    {joinedRooms.map((room) => {
+                      const isActive = room.roomCode === activeRoomCode;
+                      return (
+                        <button
+                          key={room.roomCode}
+                          type="button"
+                          role="tab"
+                          aria-selected={isActive}
+                          className={`app__room-tab${isActive ? ' app__room-tab--active' : ''}`}
+                          onClick={() => switchRoom(room.roomCode)}
+                          title={`${room.difficulty} · ${room.roomCode}`}
+                        >
+                          <span className="app__room-tab-code">{room.roomCode}</span>
+                          <span className="app__room-tab-meta">{room.difficulty.replace('-', ' ')}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="app__copy-code-wrapper">
+                    <button
+                      type="button"
+                      onClick={handleCopyRoomCode}
+                      className="app__copy-code-trigger"
+                      title="Copy room code"
+                    >
+                      <span className="app__subheader-code-text">{roomState.roomCode}</span>
+                      <svg
+                        className="app__copy-icon"
+                        xmlns="http://www.w3.org/2000/svg"
+                        viewBox="0 0 256 256"
+                        width="20"
+                        height="20"
+                        fill="currentColor"
+                        aria-hidden="true"
+                        focusable="false"
+                      >
+                        <path d="M184,64H40a8,8,0,0,0-8,8V216a8,8,0,0,0,8,8H184a8,8,0,0,0,8-8V72A8,8,0,0,0,184,64Zm-8,144H48V80H176ZM224,40V184a8,8,0,0,1-16,0V48H72a8,8,0,0,1,0-16H216A8,8,0,0,1,224,40Z" />
+                      </svg>
+                    </button>
+                  </div>
+                )}
+                <div className="app__subheader-room-actions">
+                  {joinedRooms.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={handleCopyRoomCode}
+                      className="app__button app__button--ghost"
+                      title="Copy current room code"
+                    >
+                      Copy code
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={handleCopyRoomCode}
-                    className="app__copy-code-trigger"
-                    title="Copy room code"
+                    onClick={handleLeaveCurrentRoom}
+                    className="app__button app__button--ghost"
+                    title="Leave current room"
                   >
-                    <span className="app__subheader-code-text">{roomState.roomCode}</span>
-                    <svg
-                      className="app__copy-icon"
-                      xmlns="http://www.w3.org/2000/svg"
-                      viewBox="0 0 256 256"
-                      width="20"
-                      height="20"
-                      fill="currentColor"
-                      aria-hidden="true"
-                      focusable="false"
-                    >
-                      <path d="M184,64H40a8,8,0,0,0-8,8V216a8,8,0,0,0,8,8H184a8,8,0,0,0,8-8V72A8,8,0,0,0,184,64Zm-8,144H48V80H176ZM224,40V184a8,8,0,0,1-16,0V48H72a8,8,0,0,1,0-16H216A8,8,0,0,1,224,40Z" />
-                    </svg>
+                    Leave
                   </button>
                 </div>
               </div>

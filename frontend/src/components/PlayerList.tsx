@@ -7,12 +7,14 @@ interface PlayerListProps {
   players: PlayerProgress[];
   currentPlayerId: string | null;
   onUpdatePlayerName?: (newName: string) => void;
+  showTimers?: boolean;
 }
 
 export const PlayerList: React.FC<PlayerListProps> = ({
   players,
   currentPlayerId,
   onUpdatePlayerName,
+  showTimers = true,
 }) => {
   const [editingPlayerId, setEditingPlayerId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
@@ -69,6 +71,7 @@ export const PlayerList: React.FC<PlayerListProps> = ({
               progress={player.progress}
               timerStartTime={player.timerStartTime}
               completionTime={player.completionTime}
+              showTimer={showTimers}
             />
           );
           const name = <span className="player-list__name">{player.playerName}</span>;

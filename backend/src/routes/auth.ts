@@ -68,30 +68,6 @@ export function createAuthRouter(auth: AuthService): Router {
     res.json({ user });
   });
 
-  router.post('/register', async (req, res) => {
-    if (!limitAuth(req, res)) return;
-    try {
-      const user = await auth.register(
-        String(req.body?.name ?? ''),
-        String(req.body?.email ?? ''),
-        String(req.body?.password ?? ''),
-      );
-      await startSession(auth, res, user);
-    } catch (error) {
-      await sendAuthError(res, error);
-    }
-  });
-
-  router.post('/login', async (req, res) => {
-    if (!limitAuth(req, res)) return;
-    try {
-      const user = await auth.login(String(req.body?.email ?? ''), String(req.body?.password ?? ''));
-      await startSession(auth, res, user);
-    } catch (error) {
-      await sendAuthError(res, error);
-    }
-  });
-
   router.post('/google', async (req, res) => {
     if (!limitAuth(req, res)) return;
     try {

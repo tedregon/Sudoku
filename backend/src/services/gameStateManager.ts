@@ -181,6 +181,28 @@ export class GameStateManager {
    * Restart the puzzle for one player only: clear their moves, reset progress and completionTime.
    * Does not change timerStartTime (timer keeps running).
    */
+  /**
+   * Put a player's filled cells back after a restart without moving the timer to "now".
+   */
+  restorePlayerBoard(
+    room: RoomState,
+    playerId: string,
+    moves: Map<number, number>,
+    timerStartTime: number | null,
+    completionTime: number | null,
+  ): void {
+    const player = room.players.get(playerId);
+    if (!player) return;
+    player.moves = new Map(moves);
+    player.timerStartTime = timerStartTime ?? (moves.size > 0 ? Date.now() : null);
+    player.progress = 0;
+    player.completionTime = null;
+    this.updateProgress(room, playerId);
+    if (player.progress === 100 && completionTime !== null) {
+      player.completionTime = completionTime;
+    }
+  }
+
   restartPlayerPuzzle(room: RoomState, playerId: string): boolean {
     const player = room.players.get(playerId);
     if (!player) {

@@ -1,8 +1,29 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { createServer } from 'http';
 import { Server } from 'socket.io';
 import cors from 'cors';
+
+function loadLocalEnv() {
+  const envPath = resolve(dirname(fileURLToPath(import.meta.url)), '../.env');
+  if (!existsSync(envPath)) return;
+  for (const line of readFileSync(envPath, 'utf8').split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    const value = trimmed.slice(eq + 1).trim();
+    if (process.env[key] === undefined) process.env[key] = value;
+  }
+}
+
+loadLocalEnv();
 import { RoomManager } from './services/roomManager.js';
+import { openRoomStore } from './services/roomStore.js';
+import { gridsMatch, parseRestorePayload } from './services/restorePayload.js';
 import { GameStateManager } from './services/gameStateManager.js';
 import type { MakeMovePayload, JoinRoomPayload, CreateRoomPayload, PlayerState } from './types/game.types.js';
 import { clientIpFromSocket, logSocketEvent, shortUserAgent } from './socketLog.js';
@@ -45,26 +66,66 @@ function resolvePlayerId(clientId: string | undefined, socketId: string): string
   return socketId;
 }
 
-function isPlayerIdConnected(playerId: string, socketToPlayer: Map<string, { roomCode: string; playerId: string }>): boolean {
+type SocketPlayerBinding = {
+  playerId: string;
+  /** Socket.IO rooms this connection is actively listening to. */
+  rooms: Set<string>;
+};
+
+function isPlayerIdConnected(playerId: string, socketToPlayer: Map<string, SocketPlayerBinding>): boolean {
   for (const info of socketToPlayer.values()) {
-    if (info.playerId === playerId) return true;
+    if (info.playerId === playerId && info.rooms.size > 0) return true;
   }
   return false;
 }
 
-/** Map this socket to a logical player, taking over any prior socket for that player. */
-function bindSocketToPlayer(
-  socketToPlayer: Map<string, { roomCode: string; playerId: string }>,
+/** Add a room to this socket's membership, taking over any prior socket for that player. */
+function bindSocketToRoom(
+  socketToPlayer: Map<string, SocketPlayerBinding>,
   socketId: string,
   roomCode: string,
   playerId: string,
 ): void {
+  const rooms = new Set<string>();
   for (const [sid, info] of socketToPlayer.entries()) {
     if (info.playerId === playerId && sid !== socketId) {
+      for (const code of info.rooms) rooms.add(code);
       socketToPlayer.delete(sid);
     }
   }
-  socketToPlayer.set(socketId, { roomCode, playerId });
+  const existing = socketToPlayer.get(socketId);
+  if (existing) {
+    for (const code of existing.rooms) rooms.add(code);
+  }
+  rooms.add(roomCode);
+  socketToPlayer.set(socketId, { playerId, rooms });
+}
+
+function unbindSocketFromRoom(
+  socketToPlayer: Map<string, SocketPlayerBinding>,
+  socketId: string,
+  roomCode: string,
+): void {
+  const info = socketToPlayer.get(socketId);
+  if (!info) return;
+  info.rooms.delete(roomCode);
+  if (info.rooms.size === 0) {
+    socketToPlayer.delete(socketId);
+  }
+}
+
+/** Resolve which room an action targets when the socket may be in several. */
+function resolveTargetRoom(
+  binding: SocketPlayerBinding | undefined,
+  roomCode: string | undefined,
+): string | null {
+  if (!binding || binding.rooms.size === 0) return null;
+  const requested = typeof roomCode === 'string' ? roomCode.trim().toUpperCase() : '';
+  if (requested && binding.rooms.has(requested)) return requested;
+  if (!requested && binding.rooms.size === 1) {
+    return binding.rooms.values().next().value ?? null;
+  }
+  return null;
 }
 
 /**
@@ -75,7 +136,7 @@ function removeDisconnectedNameOrphans(
   room: { players: Map<string, PlayerState> },
   keepPlayerId: string,
   playerName: string,
-  socketToPlayer: Map<string, { roomCode: string; playerId: string }>,
+  socketToPlayer: Map<string, SocketPlayerBinding>,
 ): string[] {
   const removed: string[] = [];
   for (const [pid, player] of room.players.entries()) {
@@ -111,11 +172,17 @@ app.use(cors({
 }));
 app.use(express.json());
 
-const roomManager = new RoomManager();
+let roomManager!: RoomManager;
 const gameStateManager = new GameStateManager();
 
-// Store socket ID to logical player ID mapping
-const socketToPlayer = new Map<string, { roomCode: string; playerId: string }>();
+type PlayerSeed = {
+  moves: Map<number, number>;
+  timerStartTime: number | null;
+  completionTime: number | null;
+};
+
+// Socket → logical player + all rooms this connection is in
+const socketToPlayer = new Map<string, SocketPlayerBinding>();
 
 io.on('connection', (socket) => {
   logSocketEvent('socket_connect', {
@@ -125,12 +192,13 @@ io.on('connection', (socket) => {
     userAgent: shortUserAgent(socket) ?? '',
   });
 
-  socket.on('join-room', (payload: JoinRoomPayload) => {
-    const { roomCode, playerName } = payload;
+  async function handleJoin(payload: JoinRoomPayload, seed?: PlayerSeed): Promise<void> {
+    const roomCode = typeof payload.roomCode === 'string' ? payload.roomCode.trim().toUpperCase() : '';
+    const { playerName } = payload;
     const playerId = resolvePlayerId(payload.clientId, socket.id);
     const hasStableClientId = playerId !== socket.id;
 
-    let room = roomManager.getRoom(roomCode);
+    let room = await roomManager.getRoom(roomCode);
 
     if (!room) {
       logSocketEvent('room_join_error', {
@@ -183,7 +251,7 @@ io.on('connection', (socket) => {
           orphanToAdopt.playerName = playerName;
         }
       } else {
-        const joinedRoom = roomManager.joinRoom(roomCode, playerId, playerName);
+        const joinedRoom = await roomManager.joinRoom(roomCode, playerId, playerName);
         if (!joinedRoom) {
           logSocketEvent('room_join_error', {
             socketId: socket.id,
@@ -207,17 +275,30 @@ io.on('connection', (socket) => {
       socketToPlayer,
     );
 
-    // If this socket was mapped to a different room/player, leave the old Socket.IO room
-    const previous = socketToPlayer.get(socket.id);
-    if (previous && previous.roomCode !== roomCode) {
-      socket.leave(previous.roomCode);
+    // Stay subscribed to any other rooms this socket already joined
+    socket.join(roomCode);
+    bindSocketToRoom(socketToPlayer, socket.id, roomCode, actualPlayerId);
+
+    const currentPlayer = room.players.get(actualPlayerId);
+    if (seed && currentPlayer && currentPlayer.moves.size === 0 && seed.moves.size > 0) {
+      gameStateManager.restorePlayerBoard(
+        room,
+        actualPlayerId,
+        seed.moves,
+        seed.timerStartTime,
+        seed.completionTime,
+      );
+    }
+    await roomManager.savePlayer(room, actualPlayerId);
+    if (migratedFromId) {
+      await roomManager.deleteStoredPlayer(room.roomCode, migratedFromId);
+    }
+    for (const removedId of removedOrphans) {
+      await roomManager.deleteStoredPlayer(room.roomCode, removedId);
     }
 
-    socket.join(roomCode);
-    bindSocketToPlayer(socketToPlayer, socket.id, roomCode, actualPlayerId);
-
-    const roomAfterJoin = roomManager.getRoom(roomCode);
-    const playerCount = roomAfterJoin?.players.size ?? 0;
+    const roomAfterJoin = (await roomManager.getRoom(roomCode)) ?? room;
+    const playerCount = roomAfterJoin.players.size;
     logSocketEvent('room_joined', {
       socketId: socket.id,
       roomCode,
@@ -228,22 +309,23 @@ io.on('connection', (socket) => {
       migratedFromId: migratedFromId ?? '',
       removedOrphanCount: removedOrphans.length,
       playerCount,
-      difficulty: roomAfterJoin?.difficulty ?? '',
+      difficulty: roomAfterJoin.difficulty,
     });
 
-    const playerState = gameStateManager.getPlayerState(room, actualPlayerId);
-    const allPlayers = gameStateManager.getAllPlayersProgress(room);
+    const playerState = gameStateManager.getPlayerState(roomAfterJoin, actualPlayerId);
+    const allPlayers = gameStateManager.getAllPlayersProgress(roomAfterJoin);
 
     socket.emit('room-joined', {
-      roomCode: room.roomCode,
-      puzzle: room.puzzle,
-      difficulty: room.difficulty,
+      roomCode: roomAfterJoin.roomCode,
+      puzzle: roomAfterJoin.puzzle,
+      difficulty: roomAfterJoin.difficulty,
       playerState: serializePlayerState(playerState),
       allPlayers,
     });
 
     if (isNewPlayer) {
       socket.to(roomCode).emit('player-joined', {
+        roomCode,
         playerId: actualPlayerId,
         playerName,
         allPlayers,
@@ -251,196 +333,305 @@ io.on('connection', (socket) => {
     } else if (migratedFromId || removedOrphans.length > 0) {
       // Sidebar sync after identity migrate / zombie prune (clients replace from allPlayers)
       socket.to(roomCode).emit('player-left', {
+        roomCode,
         playerId: migratedFromId ?? removedOrphans[0],
         allPlayers,
       });
     }
+  }
+
+  socket.on('join-room', (payload: JoinRoomPayload) => {
+    void handleJoin(payload).catch((error) => {
+      console.error('join-room failed', error);
+      socket.emit('room-error', { message: 'Failed to join room' });
+    });
+  });
+
+  socket.on('restore-room', (payload: { clientId?: string }) => {
+    void (async () => {
+      const playerId = resolvePlayerId(payload?.clientId, socket.id);
+      const parsed = parseRestorePayload(payload, playerId);
+      if (!parsed) {
+        socket.emit('room-error', { message: 'Room not found' });
+        return;
+      }
+
+      let room = await roomManager.getRoom(parsed.roomCode);
+      const alreadyExisted = Boolean(room);
+      if (!room) {
+        const built = roomManager.buildRestoredRoom(parsed);
+        gameStateManager.restorePlayerBoard(
+          built,
+          parsed.playerId,
+          parsed.moves,
+          parsed.timerStartTime,
+          parsed.completionTime,
+        );
+        room = await roomManager.insertRoomIfAbsent(built);
+      }
+
+      logSocketEvent('room_restored', {
+        socketId: socket.id,
+        roomCode: parsed.roomCode,
+        playerId: parsed.playerId,
+        playerName: parsed.playerName,
+        moveCount: parsed.moves.size,
+        alreadyExisted,
+      });
+
+      const seed = gridsMatch(room.puzzle.grid, parsed.puzzle.grid)
+        ? {
+            moves: parsed.moves,
+            timerStartTime: parsed.timerStartTime,
+            completionTime: parsed.completionTime,
+          }
+        : undefined;
+      await handleJoin(
+        {
+          roomCode: parsed.roomCode,
+          playerName: parsed.playerName,
+          clientId: parsed.playerId,
+        },
+        seed,
+      );
+    })().catch((error) => {
+      console.error('restore-room failed', error);
+      socket.emit('room-error', { message: 'Room not found' });
+    });
   });
 
   socket.on('create-room', (payload: CreateRoomPayload) => {
-    const { difficulty, playerName } = payload;
-    const playerId = resolvePlayerId(payload.clientId, socket.id);
+    void (async () => {
+      const { difficulty, playerName } = payload;
+      const playerId = resolvePlayerId(payload.clientId, socket.id);
 
-    // Drop prior room mapping for this socket if any
-    const previous = socketToPlayer.get(socket.id);
-    if (previous) {
-      socket.leave(previous.roomCode);
-    }
+      const room = await roomManager.createRoom(difficulty, playerId, playerName);
+      socket.join(room.roomCode);
+      bindSocketToRoom(socketToPlayer, socket.id, room.roomCode, playerId);
 
-    const room = roomManager.createRoom(difficulty, playerId, playerName);
-    socket.join(room.roomCode);
-    bindSocketToPlayer(socketToPlayer, socket.id, room.roomCode, playerId);
+      logSocketEvent('room_created', {
+        socketId: socket.id,
+        roomCode: room.roomCode,
+        playerId,
+        playerName,
+        difficulty,
+        playerCount: room.players.size,
+      });
 
-    logSocketEvent('room_created', {
-      socketId: socket.id,
-      roomCode: room.roomCode,
-      playerId,
-      playerName,
-      difficulty,
-      playerCount: room.players.size,
-    });
+      const playerState = gameStateManager.getPlayerState(room, playerId);
+      const allPlayers = gameStateManager.getAllPlayersProgress(room);
 
-    const playerState = gameStateManager.getPlayerState(room, playerId);
-    const allPlayers = gameStateManager.getAllPlayersProgress(room);
-
-    socket.emit('room-created', {
-      roomCode: room.roomCode,
-      puzzle: room.puzzle,
-      difficulty: room.difficulty,
-      playerState: serializePlayerState(playerState),
-      allPlayers,
+      socket.emit('room-created', {
+        roomCode: room.roomCode,
+        puzzle: room.puzzle,
+        difficulty: room.difficulty,
+        playerState: serializePlayerState(playerState),
+        allPlayers,
+      });
+    })().catch((error) => {
+      console.error('create-room failed', error);
+      socket.emit('room-error', { message: 'Failed to create room' });
     });
   });
 
   socket.on('make-move', (payload: MakeMovePayload) => {
-    const playerInfo = socketToPlayer.get(socket.id);
-    if (!playerInfo) {
-      socket.emit('move-error', { message: 'Not in a room' });
-      return;
-    }
+    void (async () => {
+      const binding = socketToPlayer.get(socket.id);
+      const roomCode = resolveTargetRoom(binding, payload.roomCode);
+      if (!binding || !roomCode) {
+        socket.emit('move-error', { message: 'Not in a room' });
+        return;
+      }
 
-    const room = roomManager.getRoom(playerInfo.roomCode);
-    if (!room) {
-      socket.emit('move-error', { message: 'Room not found' });
-      return;
-    }
+      const room = await roomManager.getRoom(roomCode);
+      if (!room) {
+        socket.emit('move-error', { message: 'Room not found' });
+        return;
+      }
 
-    const success = gameStateManager.makeMove(room, playerInfo.playerId, payload);
-    if (!success) {
-      socket.emit('move-error', { message: 'Invalid move' });
-      return;
-    }
+      const success = gameStateManager.makeMove(room, binding.playerId, payload);
+      if (!success) {
+        socket.emit('move-error', { message: 'Invalid move' });
+        return;
+      }
 
-    // Broadcast move to all players in room
-    const allPlayers = gameStateManager.getAllPlayersProgress(room);
-    io.to(playerInfo.roomCode).emit('move-made', {
-      playerId: playerInfo.playerId,
-      cellIndex: payload.cellIndex,
-      value: payload.value,
-      allPlayers,
+      await roomManager.savePlayer(room, binding.playerId);
+      const fresh = (await roomManager.getRoom(roomCode)) ?? room;
+      const allPlayers = gameStateManager.getAllPlayersProgress(fresh);
+      io.to(roomCode).emit('move-made', {
+        roomCode,
+        playerId: binding.playerId,
+        cellIndex: payload.cellIndex,
+        value: payload.value,
+        allPlayers,
+      });
+    })().catch((error) => {
+      console.error('make-move failed', error);
+      socket.emit('move-error', { message: 'Could not save move' });
     });
   });
 
-  socket.on('restart-puzzle', () => {
-    const playerInfo = socketToPlayer.get(socket.id);
-    if (!playerInfo) {
-      socket.emit('room-error', { message: 'Not in a room' });
-      return;
-    }
+  socket.on('restart-puzzle', (payload?: { roomCode?: string }) => {
+    void (async () => {
+      const binding = socketToPlayer.get(socket.id);
+      const roomCode = resolveTargetRoom(binding, payload?.roomCode);
+      if (!binding || !roomCode) {
+        socket.emit('room-error', { message: 'Not in a room' });
+        return;
+      }
 
-    const room = roomManager.getRoom(playerInfo.roomCode);
-    if (!room) {
-      socket.emit('room-error', { message: 'Room not found' });
-      return;
-    }
+      const room = await roomManager.getRoom(roomCode);
+      if (!room) {
+        socket.emit('room-error', { message: 'Room not found' });
+        return;
+      }
 
-    const success = gameStateManager.restartPlayerPuzzle(room, playerInfo.playerId);
-    if (!success) {
+      const success = gameStateManager.restartPlayerPuzzle(room, binding.playerId);
+      if (!success) {
+        socket.emit('room-error', { message: 'Failed to restart puzzle' });
+        return;
+      }
+
+      await roomManager.savePlayer(room, binding.playerId);
+      const fresh = (await roomManager.getRoom(roomCode)) ?? room;
+      const playerState = gameStateManager.getPlayerState(fresh, binding.playerId);
+      const allPlayers = gameStateManager.getAllPlayersProgress(fresh);
+      io.to(roomCode).emit('puzzle-restarted', {
+        roomCode,
+        playerId: binding.playerId,
+        playerState: serializePlayerState(playerState),
+        allPlayers,
+      });
+    })().catch((error) => {
+      console.error('restart-puzzle failed', error);
       socket.emit('room-error', { message: 'Failed to restart puzzle' });
-      return;
-    }
-
-    const playerState = gameStateManager.getPlayerState(room, playerInfo.playerId);
-    const allPlayers = gameStateManager.getAllPlayersProgress(room);
-    io.to(playerInfo.roomCode).emit('puzzle-restarted', {
-      playerId: playerInfo.playerId,
-      playerState: serializePlayerState(playerState),
-      allPlayers,
     });
   });
 
-  socket.on('update-player-name', (payload: { newName: string }) => {
-    const playerInfo = socketToPlayer.get(socket.id);
-    if (!playerInfo) {
-      socket.emit('room-error', { message: 'Not in a room' });
-      return;
-    }
+  socket.on('update-player-name', (payload: { newName: string; roomCode?: string }) => {
+    void (async () => {
+      const binding = socketToPlayer.get(socket.id);
+      if (!binding || binding.rooms.size === 0) {
+        socket.emit('room-error', { message: 'Not in a room' });
+        return;
+      }
 
-    const room = roomManager.getRoom(playerInfo.roomCode);
-    if (!room) {
-      socket.emit('room-error', { message: 'Room not found' });
-      return;
-    }
+      // Name is per player identity — update every room this socket is in
+      const roomsToUpdate = payload.roomCode
+        ? [resolveTargetRoom(binding, payload.roomCode)].filter((code): code is string => Boolean(code))
+        : Array.from(binding.rooms);
 
-    const success = roomManager.updatePlayerName(playerInfo.roomCode, playerInfo.playerId, payload.newName);
-    if (!success) {
+      for (const roomCode of roomsToUpdate) {
+        const success = await roomManager.updatePlayerName(roomCode, binding.playerId, payload.newName);
+        if (!success) continue;
+
+        const room = await roomManager.getRoom(roomCode);
+        if (!room) continue;
+
+        const allPlayers = gameStateManager.getAllPlayersProgress(room);
+        io.to(roomCode).emit('player-name-updated', {
+          roomCode,
+          playerId: binding.playerId,
+          newName: payload.newName,
+          allPlayers,
+        });
+      }
+    })().catch((error) => {
+      console.error('update-player-name failed', error);
       socket.emit('room-error', { message: 'Failed to update player name' });
-      return;
-    }
-
-    // Broadcast updated player list to all players in room
-    const allPlayers = gameStateManager.getAllPlayersProgress(room);
-    io.to(playerInfo.roomCode).emit('player-name-updated', {
-      playerId: playerInfo.playerId,
-      newName: payload.newName,
-      allPlayers,
     });
   });
 
-  socket.on('leave-room', () => {
-    const playerInfo = socketToPlayer.get(socket.id);
-    if (playerInfo) {
-      const roomBeforeLeave = roomManager.getRoom(playerInfo.roomCode);
-      const playerName = roomBeforeLeave?.players.get(playerInfo.playerId)?.playerName ?? '';
+  socket.on('leave-room', (payload?: { roomCode?: string }) => {
+    void (async () => {
+      const binding = socketToPlayer.get(socket.id);
+      const roomCode = resolveTargetRoom(binding, payload?.roomCode);
+      if (!binding || !roomCode) return;
+
+      const roomBeforeLeave = await roomManager.getRoom(roomCode);
+      const playerName = roomBeforeLeave?.players.get(binding.playerId)?.playerName ?? '';
       logSocketEvent('room_leave_explicit', {
         socketId: socket.id,
-        roomCode: playerInfo.roomCode,
-        playerId: playerInfo.playerId,
+        roomCode,
+        playerId: binding.playerId,
         playerName,
         playerCountBefore: roomBeforeLeave?.players.size ?? 0,
       });
-      roomManager.leaveRoom(playerInfo.roomCode, playerInfo.playerId);
-      socket.leave(playerInfo.roomCode);
-      
-      // Notify other players
-      const room = roomManager.getRoom(playerInfo.roomCode);
+      await roomManager.leaveRoom(roomCode, binding.playerId);
+      socket.leave(roomCode);
+      unbindSocketFromRoom(socketToPlayer, socket.id, roomCode);
+
+      const room = await roomManager.getRoom(roomCode);
       if (room) {
-        socket.to(playerInfo.roomCode).emit('player-left', {
-          playerId: playerInfo.playerId,
+        socket.to(roomCode).emit('player-left', {
+          roomCode,
+          playerId: binding.playerId,
           allPlayers: gameStateManager.getAllPlayersProgress(room),
         });
       }
-      
-      socketToPlayer.delete(socket.id);
-    }
+    })().catch((error) => {
+      console.error('leave-room failed', error);
+    });
   });
 
   socket.on('disconnect', (reason) => {
-    const playerInfo = socketToPlayer.get(socket.id);
-    let playerName = '';
-    let roomPlayerCount = 0;
-    let difficulty: string | undefined;
-    if (playerInfo) {
-      const room = roomManager.getRoom(playerInfo.roomCode);
-      playerName = room?.players.get(playerInfo.playerId)?.playerName ?? '';
-      roomPlayerCount = room?.players.size ?? 0;
-      difficulty = room?.difficulty;
-      // Don't call leaveRoom - preserve player state for reconnection
-      // Just remove the socket mapping so they can reconnect with the same playerId
-      socket.leave(playerInfo.roomCode);
-      // Don't notify other players - they're just disconnected, not left
-      // The player state remains in the room for reconnection
-      socketToPlayer.delete(socket.id);
-    }
+    void (async () => {
+      const binding = socketToPlayer.get(socket.id);
+      const roomCodes = binding ? Array.from(binding.rooms) : [];
+      let playerName = '';
+      let roomPlayerCount = 0;
+      let difficulty: string | undefined;
+      if (binding) {
+        try {
+          const firstRoomCode = roomCodes[0];
+          if (firstRoomCode) {
+            const room = await roomManager.getRoom(firstRoomCode);
+            playerName = room?.players.get(binding.playerId)?.playerName ?? '';
+            roomPlayerCount = room?.players.size ?? 0;
+            difficulty = room?.difficulty;
+          }
+        } catch (error) {
+          console.error('disconnect room lookup failed', error);
+        }
+        // Keep saved boards so this player can reconnect after a drop or deploy.
+        for (const roomCode of roomCodes) {
+          socket.leave(roomCode);
+        }
+        socketToPlayer.delete(socket.id);
+      }
 
-    logSocketEvent('socket_disconnect', {
-      socketId: socket.id,
-      disconnectReason: reason,
-      hadActiveRoomMapping: Boolean(playerInfo),
-      roomCode: playerInfo?.roomCode ?? '',
-      playerId: playerInfo?.playerId ?? '',
-      playerName,
-      roomPlayerCount,
-      difficulty: difficulty ?? '',
-      transportAtDisconnect: socket.conn.transport.name,
-    });
+      logSocketEvent('socket_disconnect', {
+        socketId: socket.id,
+        disconnectReason: reason,
+        hadActiveRoomMapping: Boolean(binding),
+        roomCode: roomCodes.join(',') || '',
+        playerId: binding?.playerId ?? '',
+        playerName,
+        roomPlayerCount,
+        difficulty: difficulty ?? '',
+        transportAtDisconnect: socket.conn.transport.name,
+      });
+    })();
   });
 });
 
 const PORT = process.env.PORT || 3001;
 
+let shuttingDown = false;
+function shutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`Received ${signal}, closing server`);
+  io.close();
+  httpServer.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 3000).unref();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+
 openAuthStore()
-  .then((store) => {
+  .then(async (store) => {
+    roomManager = new RoomManager(await openRoomStore());
     app.use('/api/auth', createAuthRouter(new AuthService(store)));
     httpServer.listen(PORT, () => {
       console.log(`Server running on port ${PORT}`);

@@ -25,6 +25,8 @@ export interface RoomState {
 export interface MakeMovePayload {
   cellIndex: number;
   value: number | null;
+  /** Required when the socket is in more than one room. */
+  roomCode?: string;
 }
 
 export interface JoinRoomPayload {

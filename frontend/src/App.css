@@ -84,7 +84,8 @@ body {
 }
 
 .app__appearance .app__theme-system,
-.app__appearance .app__theme-toggle {
+.app__appearance .app__theme-toggle,
+.app__appearance .app__hide-timer {
   display: grid;
   grid-column: 1 / -1;
   grid-template-columns: subgrid;
@@ -95,7 +96,8 @@ body {
   gap: normal;
 }
 
-.app__appearance .app__theme-system {
+.app__appearance .app__theme-system,
+.app__appearance .app__hide-timer {
   width: auto;
   font-weight: 500;
 }
@@ -232,9 +234,24 @@ body {
 .app__settings {
   display: flex;
   flex-direction: column;
+  align-items: stretch;
+  gap: 1.25rem;
+  width: 100%;
+}
+
+.app__settings-columns {
+  display: grid;
+  grid-template-columns: 65% 35%;
+  align-items: start;
+  width: 100%;
+}
+
+.app__settings-column {
+  display: flex;
+  flex-direction: column;
   align-items: flex-start;
   gap: 1.25rem;
-  max-width: 24rem;
+  min-width: 0;
 }
 
 .app__settings .app__nav-join-btn {
@@ -300,6 +317,7 @@ body {
   border: 1px solid #b1b1b1;
   border-radius: 13%;
   display: block;
+  overflow: hidden;
 }
 
 .app__nav-difficulties {
@@ -332,6 +350,73 @@ body {
   color: #5c6b7a;
 }
 
+.app__text-link {
+  padding: 0;
+  border: none;
+  background: none;
+  color: #4F3BF4;
+  font: inherit;
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1.4;
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+  cursor: pointer;
+}
+
+.app__text-link:hover {
+  color: #4331D1;
+}
+
+.app__legal-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 1rem;
+  margin: 0;
+}
+
+.app__privacy {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.75rem;
+  max-width: 40rem;
+}
+
+.app__privacy h2 {
+  margin: 0.5rem 0 0;
+  font-size: 1.05rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.app__privacy p,
+.app__privacy li {
+  margin: 0;
+  color: #3d4c5c;
+  font-size: 0.95rem;
+  line-height: 1.5;
+}
+
+.app__privacy a {
+  color: #4F3BF4;
+  font-weight: 600;
+}
+
+.app__privacy ul {
+  margin: 0;
+  padding-left: 1.2rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.app__privacy-updated {
+  color: #5c6b7a;
+  font-size: 0.875rem;
+}
+
 .app__nav-actions {
   display: flex;
   flex-direction: row;
@@ -345,37 +430,15 @@ body {
   font-size: 0.875rem;
 }
 
-.account-modal__switch {
-  margin-top: 0.25rem;
-  padding: 0;
-  border: none;
-  background: none;
-  color: #4F3BF4;
-  font: inherit;
-  font-size: 0.875rem;
-  font-weight: 600;
-  text-align: left;
-  cursor: pointer;
-}
-
-.account-modal__switch:hover {
-  color: #4331D1;
-}
-
-.account-modal__google {
-  margin-top: 1rem;
-}
-
-.account-modal__or {
-  margin: 0 0 0.75rem;
-  color: #5c6b7a;
-  font-size: 0.875rem;
-  text-align: center;
-}
-
-.account-modal__google-button {
+.app__google-sign-in {
   display: flex;
-  justify-content: center;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.5rem;
+}
+
+.app__google-sign-in-button {
+  min-height: 40px;
 }
 
 .app__nav-difficulty-label {
@@ -582,6 +645,79 @@ body {
   width: 20px;
   height: 20px;
   display: block;
+}
+
+.app__room-switcher {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
+.app__room-tab {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.1rem;
+  padding: 0.35rem 0.65rem;
+  border: 1px solid rgba(79, 59, 244, 0.28);
+  border-radius: 8px;
+  background: #fff;
+  color: #4F3BF4;
+  cursor: pointer;
+  font: inherit;
+  line-height: 1.2;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.app__room-tab:hover {
+  background-color: rgba(79, 59, 244, 0.08);
+}
+
+.app__room-tab--active {
+  background-color: #4F3BF4;
+  border-color: #4F3BF4;
+  color: #fff;
+}
+
+.app__room-tab-code {
+  font-family: 'Roboto Mono', monospace;
+  font-weight: 700;
+  font-size: 0.9375rem;
+  letter-spacing: 0.05em;
+}
+
+.app__room-tab-meta {
+  font-size: 0.6875rem;
+  font-weight: 600;
+  text-transform: capitalize;
+  opacity: 0.8;
+}
+
+.app__subheader-room-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin-left: 0.25rem;
+}
+
+.app__button--ghost {
+  background: transparent;
+  border: 1px solid rgba(51, 51, 51, 0.2);
+  color: #333;
+  border-radius: 8px;
+  padding: 0.4rem 0.65rem;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  font-family: "Figtree", sans-serif;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.app__button--ghost:hover {
+  background-color: rgba(51, 51, 51, 0.06);
+  border-color: rgba(51, 51, 51, 0.35);
 }
 
 .app__subheader-messages {
@@ -2270,7 +2406,7 @@ html[data-theme="night"] .player-list__item--current .player-list__name {
 .progress-bar__row {
   position: absolute;
   inset: 0;
-  z-index: 1;
+  z-index: 2;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -2280,10 +2416,27 @@ html[data-theme="night"] .player-list__item--current .player-list__name {
   box-sizing: border-box;
 }
 
-.progress-bar__check {
+.progress-bar__trophy {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
   display: flex;
+  align-items: center;
+  justify-content: center;
   color: #fff;
-  line-height: 0;
+  pointer-events: none;
+}
+
+.progress-bar__trophy svg {
+  width: auto;
+  height: 100%;
+  max-width: 100%;
+}
+
+.progress-bar__container:has(.progress-bar__trophy) .progress-bar__time {
+  background-color: transparent;
+  color: #2a1d8f;
+  transform: translateY(-0.45rem);
 }
 
 .progress-bar__spacer {
@@ -2704,6 +2857,10 @@ html[data-theme="night"] .player-list__item--current .player-list__name {
     flex: none;
   }
 
+  .app__settings-columns {
+    grid-template-columns: 1fr;
+  }
+
   .app__players .player-list {
     width: 100%;
     min-width: 0;
@@ -2975,8 +3132,19 @@ html[data-theme="night"] {
 }
 
 html[data-theme="night"] .app__account-hint,
-html[data-theme="night"] .account-modal__or {
+html[data-theme="night"] .app__privacy-updated,
+html[data-theme="night"] .app__privacy p,
+html[data-theme="night"] .app__privacy li {
   color: #9aabc0;
+}
+
+html[data-theme="night"] .app__text-link,
+html[data-theme="night"] .app__privacy a {
+  color: #c4b8ff;
+}
+
+html[data-theme="night"] .app__privacy h2 {
+  color: #e7edf6;
 }
 
 html[data-theme="night"] body {
@@ -3004,6 +3172,32 @@ html[data-theme="night"] .app__container {
 html[data-theme="night"] .app__account-name,
 html[data-theme="night"] .app__nav-title,
 html[data-theme="night"] .app__nav-difficulty-label,
+html[data-theme="night"] .app__room-tab {
+  background: #151a24;
+  border-color: rgba(196, 184, 255, 0.35);
+  color: #c4b8ff;
+}
+
+html[data-theme="night"] .app__room-tab:hover {
+  background-color: rgba(196, 184, 255, 0.1);
+}
+
+html[data-theme="night"] .app__room-tab--active {
+  background-color: #6b5af5;
+  border-color: #6b5af5;
+  color: #fff;
+}
+
+html[data-theme="night"] .app__button--ghost {
+  color: #d7e0ec;
+  border-color: rgba(215, 224, 236, 0.25);
+}
+
+html[data-theme="night"] .app__button--ghost:hover {
+  background-color: rgba(215, 224, 236, 0.08);
+  border-color: rgba(215, 224, 236, 0.4);
+}
+
 html[data-theme="night"] .app__subheader-title,
 html[data-theme="night"] .app__label,
 html[data-theme="night"] .app__toggle,
@@ -3352,6 +3546,11 @@ html[data-theme="night"] .progress-bar__fill--complete {
 html[data-theme="night"] .progress-bar__time {
   color: #c4b8ff;
   background-color: #1c2330;
+}
+
+html[data-theme="night"] .progress-bar__container:has(.progress-bar__trophy) .progress-bar__time {
+  background-color: transparent;
+  color: #2a1d8f;
 }
 
 html[data-theme="night"] .join-room-modal__content,

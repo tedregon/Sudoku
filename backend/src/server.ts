@@ -122,7 +122,8 @@ function resolveTargetRoom(
   if (!binding || binding.rooms.size === 0) return null;
   const requested = typeof roomCode === 'string' ? roomCode.trim().toUpperCase() : '';
   if (requested && binding.rooms.has(requested)) return requested;
-  if (!requested && binding.rooms.size === 1) {
+  // Single-room sockets: accept even if the client omitted/mismatched roomCode
+  if (binding.rooms.size === 1) {
     return binding.rooms.values().next().value ?? null;
   }
   return null;
@@ -443,27 +444,28 @@ io.on('connection', (socket) => {
         return;
       }
 
-      const room = await roomManager.getRoom(roomCode);
-      if (!room) {
-        socket.emit('move-error', { message: 'Room not found' });
-        return;
-      }
+      await roomManager.runExclusive(roomCode, async () => {
+        const room = await roomManager.getRoom(roomCode);
+        if (!room) {
+          socket.emit('move-error', { message: 'Room not found' });
+          return;
+        }
 
-      const success = gameStateManager.makeMove(room, binding.playerId, payload);
-      if (!success) {
-        socket.emit('move-error', { message: 'Invalid move' });
-        return;
-      }
+        const success = gameStateManager.makeMove(room, binding.playerId, payload);
+        if (!success) {
+          socket.emit('move-error', { message: 'Invalid move' });
+          return;
+        }
 
-      await roomManager.savePlayer(room, binding.playerId);
-      const fresh = (await roomManager.getRoom(roomCode)) ?? room;
-      const allPlayers = gameStateManager.getAllPlayersProgress(fresh);
-      io.to(roomCode).emit('move-made', {
-        roomCode,
-        playerId: binding.playerId,
-        cellIndex: payload.cellIndex,
-        value: payload.value,
-        allPlayers,
+        await roomManager.savePlayer(room, binding.playerId);
+        const allPlayers = gameStateManager.getAllPlayersProgress(room);
+        io.to(roomCode).emit('move-made', {
+          roomCode,
+          playerId: binding.playerId,
+          cellIndex: payload.cellIndex,
+          value: payload.value,
+          allPlayers,
+        });
       });
     })().catch((error) => {
       console.error('make-move failed', error);
@@ -480,27 +482,28 @@ io.on('connection', (socket) => {
         return;
       }
 
-      const room = await roomManager.getRoom(roomCode);
-      if (!room) {
-        socket.emit('room-error', { message: 'Room not found' });
-        return;
-      }
+      await roomManager.runExclusive(roomCode, async () => {
+        const room = await roomManager.getRoom(roomCode);
+        if (!room) {
+          socket.emit('room-error', { message: 'Room not found' });
+          return;
+        }
 
-      const success = gameStateManager.restartPlayerPuzzle(room, binding.playerId);
-      if (!success) {
-        socket.emit('room-error', { message: 'Failed to restart puzzle' });
-        return;
-      }
+        const success = gameStateManager.restartPlayerPuzzle(room, binding.playerId);
+        if (!success) {
+          socket.emit('room-error', { message: 'Failed to restart puzzle' });
+          return;
+        }
 
-      await roomManager.savePlayer(room, binding.playerId);
-      const fresh = (await roomManager.getRoom(roomCode)) ?? room;
-      const playerState = gameStateManager.getPlayerState(fresh, binding.playerId);
-      const allPlayers = gameStateManager.getAllPlayersProgress(fresh);
-      io.to(roomCode).emit('puzzle-restarted', {
-        roomCode,
-        playerId: binding.playerId,
-        playerState: serializePlayerState(playerState),
-        allPlayers,
+        await roomManager.savePlayer(room, binding.playerId);
+        const playerState = gameStateManager.getPlayerState(room, binding.playerId);
+        const allPlayers = gameStateManager.getAllPlayersProgress(room);
+        io.to(roomCode).emit('puzzle-restarted', {
+          roomCode,
+          playerId: binding.playerId,
+          playerState: serializePlayerState(playerState),
+          allPlayers,
+        });
       });
     })().catch((error) => {
       console.error('restart-puzzle failed', error);

@@ -477,7 +477,8 @@ export function useGameState() {
     };
 
     const resolveEventRoom = (roomCode: string | undefined, playerId: string): string | null => {
-      if (roomCode && roomsByCodeRef.current[roomCode]) return roomCode;
+      const normalized = typeof roomCode === 'string' ? roomCode.trim().toUpperCase() : '';
+      if (normalized && roomsByCodeRef.current[normalized]) return normalized;
       // Legacy events without roomCode: match by membership in a single room only
       const matches = Object.values(roomsByCodeRef.current).filter((room) =>
         room.allPlayers.some((p) => p.playerId === playerId) ||
@@ -522,11 +523,6 @@ export function useGameState() {
       }
 
       patchRoom(roomCode, (prev) => {
-        const updatedPlayers = prev.allPlayers.map((p) => {
-          const updatedPlayer = data.allPlayers.find((ap) => ap.playerId === p.playerId);
-          return updatedPlayer || p;
-        });
-
         let updatedPlayerState = prev.playerState;
         if (prev.playerState && prev.playerState.playerId === data.playerId) {
           const moves = prev.playerState.moves instanceof Map
@@ -543,16 +539,16 @@ export function useGameState() {
           updatedPlayerState = {
             ...prev.playerState,
             moves,
-            progress: playerProgress?.progress || prev.playerState.progress,
-            timerStartTime: playerProgress?.timerStartTime || prev.playerState.timerStartTime,
-            completionTime: playerProgress?.completionTime || prev.playerState.completionTime,
+            progress: playerProgress?.progress ?? prev.playerState.progress,
+            timerStartTime: playerProgress?.timerStartTime ?? prev.playerState.timerStartTime,
+            completionTime: playerProgress?.completionTime ?? prev.playerState.completionTime,
           };
         }
 
         return {
           ...prev,
           playerState: updatedPlayerState,
-          allPlayers: updatedPlayers,
+          allPlayers: data.allPlayers,
         };
       });
     };
